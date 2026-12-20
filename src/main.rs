@@ -283,6 +283,8 @@ fn run_child(mode: &str, bin: &std::path::Path, low: bool) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0000_4000); // BELOW_NORMAL_PRIORITY_CLASS
     }
+    #[cfg(not(windows))]
+    let _ = low; // priority is only lowered on Windows
     let mut child = cmd.spawn().ok()?;
     // Read as it comes: a full pipe would stop a child that lists many effects.
     let reader = child.stdout.take().map(|mut so| {
