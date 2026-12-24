@@ -203,12 +203,39 @@ fn a_button_press_reaches_the_plugin_and_its_answer_comes_back() {
     let p = effect("org.effectcraft.test.allparams");
     let m = p.manifest();
     let button = m.params.iter().find(|q| q.kind == PluginParamKind::Button).unwrap_or_else(|| panic!("no button in {:?}", m.params));
-    let (flat, texts) = defaults(p.as_ref(), &[]);
+    let (flat, texts) = defaults(p.as_ref(), &[("bool", &[0.0])]);
     let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
     let changes = p.press(&button.id, &params, 0.0, [64.0, 48.0], 77).unwrap_or_else(|e| panic!("press: {e}"));
     assert!(changes.iter().any(|c| c.id.ends_with("custom") && c.text.as_deref() == Some("pressed")), "{changes:?}");
+    // A colour, a point (y up in the plug-in, down in EffectCraft; the layer is 48 high) and a value split over sliders.
+    let values = |id: &str| changes.iter().find(|c| c.id.ends_with(id)).unwrap_or_else(|| panic!("no {id} in {changes:?}")).values.clone();
+    assert_eq!(values("rgba"), [0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(values("double2d"), [16.0, 36.0]);
+    assert_eq!([values("double3d_x"), values("double3d_y"), values("double3d_z")].concat(), [7.0, 8.0, 9.0]);
     // Reported once: the next ask has nothing new.
     assert!(p.changes(77).is_empty());
+}
+
+/// A render-unsafe plug-in whose button is still working must not hold up the helper: the button
+/// may be waiting for an answer only the helper can pass on.
+#[test]
+fn a_working_button_does_not_hold_up_the_helper() {
+    let _s = serial();
+    if setup().is_none() {
+        return;
+    }
+    let p = effect("org.effectcraft.test.allparams");
+    let m = p.manifest();
+    let button = m.params.iter().find(|q| q.kind == PluginParamKind::Button).unwrap_or_else(|| panic!("no button in {:?}", m.params));
+    let (flat, texts) = defaults(p.as_ref(), &[("bool", &[1.0])]);
+    let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
+    let changes = p.press(&button.id, &params, 0.0, [64.0, 48.0], 78).unwrap_or_else(|e| panic!("press: {e}"));
+    assert!(changes.is_empty(), "the button should still be waiting: {changes:?}");
+    let asked = std::time::Instant::now();
+    p.padding(&params, 0.0, 1.0, [64.0, 48.0], 78);
+    assert!(asked.elapsed().as_secs() < 3, "held up for {:?}", asked.elapsed());
+    let changes = p.changes_with(78, &host(64, 48));
+    assert!(changes.iter().any(|c| c.text.as_deref() == Some("pressed")), "{changes:?}");
 }
 
 #[test]

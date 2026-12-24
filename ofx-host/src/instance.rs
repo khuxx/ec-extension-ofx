@@ -573,6 +573,8 @@ pub struct Instance {
     /// unchanged is not applied again, so what the plug-in set on its own (from its window)
     /// survives until EffectCraft has stored it ([`Instance::plugin_changes`]).
     pub sent: Mutex<HashMap<String, Vec<PVal>>>,
+    /// The layer size (layer pixels) those values were converted with, for converting back.
+    pub sent_layer: Mutex<[f64; 2]>,
     /// Parameters given a new value since the last render, which tells the plug-in
     /// (`InstanceChanged`): values are also applied before a padding measure or a button press,
     /// and the render must still announce those.
@@ -640,6 +642,7 @@ impl Instance {
             created: false,
             rendered: false,
             sent: Mutex::new(HashMap::new()),
+            sent_layer: Mutex::new([NOMINAL_LAYER; 2]),
             unannounced: Mutex::new(Vec::new()),
             gl_attached: false,
             last_frame: None,
@@ -721,7 +724,9 @@ impl Instance {
     /// Apply new parameter values; returns the names whose value changed. Values EffectCraft
     /// gave before are skipped (see [`Instance::sent`]).
     /// Give the plug-in EffectCraft's values; the changed names are kept for [`Instance::take_unannounced`].
-    pub fn apply_values(&self, values: &HashMap<String, Vec<PVal>>) {
+    /// `layer`: the layer size they were converted with.
+    pub fn apply_values(&self, values: &HashMap<String, Vec<PVal>>, layer: [f64; 2]) {
+        *self.sent_layer.lock().unwrap_or_else(PoisonError::into_inner) = layer;
         let mut changed = self.unannounced.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
         for (name, v) in values {
@@ -748,9 +753,9 @@ impl Instance {
 
     /// The parameters the plug-in set on its own since EffectCraft last gave or was told their
     /// value, as EffectCraft values; they count as told afterwards.
-    // shortcut: text and one-value parameters only; positions and multi-component values are not reported, add them when a plug-in writes those from its window.
     pub fn plugin_changes(&self, bindings: &Bindings) -> Vec<ParamChange> {
         let mut out = Vec::new();
+        let [layer_w, layer_h] = *self.sent_layer.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
         for b in &bindings.items {
             let Some(p) = self.obj.param(&b.name) else { continue };
@@ -762,6 +767,8 @@ impl Instance {
                 continue;
             }
             let first = now.first();
+            let nums: Vec<f64> = now.iter().filter_map(as_double).collect();
+            let numbers = |values: Vec<f64>| ParamChange { id: b.id.clone(), values, text: None };
             let change = match (&b.src, b.kind) {
                 (Src::Text { .. }, PKind::Double) => {
                     first.and_then(as_double).map(|v| ParamChange { id: b.id.clone(), values: vec![], text: Some(v.to_string()) })
@@ -776,12 +783,34 @@ impl Instance {
                 }
                 (Src::Flat { n: 1, .. }, PKind::Double) => first.and_then(as_double).map(|v| ParamChange { id: b.id.clone(), values: vec![v], text: None }),
                 (Src::Flat { n: 1, .. }, _) => first.and_then(as_int).map(|v| ParamChange { id: b.id.clone(), values: vec![f64::from(v)], text: None }),
-                _ => None,
+                // EffectCraft's colours always have an alpha.
+                (Src::Flat { .. }, _) => match nums[..] {
+                    [red, green, blue] => Some(numbers(vec![red, green, blue, 1.0])),
+                    [_, _, _, _] => Some(numbers(nums.clone())),
+                    _ => None,
+                },
+                // The way back of `Bindings::decode`, into layer pixels.
+                (Src::Pos { flip, centred, .. }, _) => match nums[..] {
+                    [x, y, ref z @ ..] => {
+                        let (x, y) = if *centred {
+                            ((x + 1.0) / 2.0 * layer_w.max(1.0), (1.0 - y) / 2.0 * layer_h.max(1.0))
+                        } else {
+                            (x, if *flip { layer_h - y } else { y })
+                        };
+                        Some(numbers([&[x, y], z].concat()))
+                    }
+                    _ => None,
+                },
+                (Src::Split { .. }, _) => None,
             };
-            if let Some(c) = change {
-                sent.insert(b.name.clone(), now);
+            if let Src::Split { ids, .. } = &b.src {
+                out.extend(ids.iter().zip(nums).map(|(id, v)| ParamChange { id: id.clone(), values: vec![v], text: None }));
+            } else if let Some(c) = change {
                 out.push(c);
+            } else {
+                continue;
             }
+            sent.insert(b.name.clone(), now);
         }
         out
     }

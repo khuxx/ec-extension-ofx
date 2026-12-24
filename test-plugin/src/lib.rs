@@ -105,7 +105,16 @@ unsafe fn dispatch(k: usize, action: &[u8], effect: Effect, in_args: Props, out_
             // The push button: the plug-in answers by setting its custom parameter, as plug-ins
             // that open their own window (Mocha Pro) store their data.
             b"OfxActionInstanceChanged" if k == ALL_PARAMS && suites().get_string(in_args, c"OfxPropName").as_deref() == Some("button") => {
+                // Ticked: ask the host for another time first, as Real Lens Flares' designer does.
+                let mut ask = 0 as c_int;
+                (suites().param.get_value)(param(effect, c"bool"), &mut ask as *mut c_int);
+                if ask != 0 {
+                    double_param(effect, c"double", 3.0);
+                }
                 (suites().param.set_value)(param(effect, c"custom"), c"pressed".as_ptr());
+                (suites().param.set_value)(param(effect, c"rgba"), 0.1f64, 0.2f64, 0.3f64, 0.4f64);
+                (suites().param.set_value)(param(effect, c"double2d"), 16.0f64, 12.0f64);
+                (suites().param.set_value)(param(effect, c"double3d"), 7.0f64, 8.0f64, 9.0f64);
                 OK
             }
             _ => REPLY_DEFAULT,
@@ -122,7 +131,7 @@ unsafe fn describe(k: usize, effect: Effect) -> Status {
         s.set_str(p, c"OfxImageEffectPluginPropGrouping", 0, c"EC Test");
         s.set_str(p, c"OfxImageEffectPropSupportedContexts", 0, if k == MIX { c"OfxImageEffectContextGeneral" } else { c"OfxImageEffectContextFilter" });
         s.set_str(p, c"OfxImageEffectPropSupportedPixelDepths", 0, c"OfxBitDepthFloat");
-        s.set_str(p, c"OfxImageEffectPluginRenderThreadSafety", 0, c"OfxImageEffectRenderFullySafe");
+        s.set_str(p, c"OfxImageEffectPluginRenderThreadSafety", 0, if k == ALL_PARAMS { c"OfxImageEffectRenderUnsafe" } else { c"OfxImageEffectRenderFullySafe" });
         s.set_int(p, c"OfxImageEffectPropSupportsTiles", 0, 0);
         s.set_int(p, c"OfxImageEffectPropTemporalClipAccess", 0, (k == ECHO) as c_int);
     }

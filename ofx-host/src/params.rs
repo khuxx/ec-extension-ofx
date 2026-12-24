@@ -326,6 +326,8 @@ pub fn initial_value(kind: PKind, props: &PropSet) -> Vec<PVal> {
 pub enum Src {
     /// One flattened value.
     Flat { at: usize, n: usize },
+    /// Several numbers shown as one slider each: the sliders' ids, in order.
+    Split { at: usize, ids: Vec<String> },
     /// A point: `x, y` in buffer pixels (+ `z` when `with_z`) at `at`. `flip` converts to OFX
     /// canonical y-up positions (absolute XY positions); otherwise the value is plain layer
     /// pixels (y down, unflipped). `centred`: the plug-in reads the value as it stores its
@@ -411,9 +413,10 @@ impl Bindings {
                         let i = f(*at).round().max(0.0) as usize;
                         vec![PVal::text(b.choices.get(i).map(String::as_str).unwrap_or(""))]
                     }
-                    PKind::Int2D | PKind::Int3D => (0..*n).map(|k| PVal::Int(f(*at + k).round() as i32)).collect(),
                     _ => (0..*n).map(|k| PVal::Double(f(*at + k))).collect(),
                 },
+                (Src::Split { at, ids }, PKind::Int2D | PKind::Int3D) => (0..ids.len()).map(|k| PVal::Int(f(*at + k).round() as i32)).collect(),
+                (Src::Split { at, ids }, _) => (0..ids.len()).map(|k| PVal::Double(f(*at + k))).collect(),
             };
             out.insert(b.name.clone(), v);
         }
@@ -706,9 +709,9 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String],
                     }
                     bindings.items.push(Binding {
                         name: p.name.clone(),
-                        id: ids.into_iter().next().unwrap_or_default(),
+                        id: ids.first().cloned().unwrap_or_default(),
                         kind: p.kind,
-                        src: Src::Flat { at: flat, n },
+                        src: Src::Split { at: flat, ids },
                         choices: vec![],
                     });
                     flat += n;
@@ -728,9 +731,9 @@ pub fn map_params(set: &ParamSet, page_order: &[String], layer_clips: &[String],
                 }
                 bindings.items.push(Binding {
                     name: p.name.clone(),
-                    id: ids.into_iter().next().unwrap_or_default(),
+                    id: ids.first().cloned().unwrap_or_default(),
                     kind: p.kind,
-                    src: Src::Flat { at: flat, n },
+                    src: Src::Split { at: flat, ids },
                     choices: vec![],
                 });
                 flat += n;

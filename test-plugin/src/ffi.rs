@@ -67,7 +67,7 @@ pub struct ParameterSuite {
     pub get_handle: unsafe extern "C" fn(ParamSet, *const c_char, *mut Param, *mut Props) -> Status,
     _set_get_property_set: *const c_void,
     _get_property_set: *const c_void,
-    _get_value: *const c_void,
+    pub get_value: unsafe extern "C" fn(Param, ...) -> Status,
     pub get_value_at_time: unsafe extern "C" fn(Param, c_double, ...) -> Status,
     _derivative_integral: [*const c_void; 2],
     pub set_value: unsafe extern "C" fn(Param, ...) -> Status,

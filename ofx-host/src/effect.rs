@@ -50,6 +50,42 @@ struct Pool {
     idle: HashMap<u64, (u64, Vec<Instance>)>,
 }
 
+/// Work for a UI thread, and who to tell when it is done.
+type Job = (Box<dyn FnOnce() + Send>, Sender<()>);
+
+/// UI threads waiting for their plug-in library's next button press: (library, its job queue).
+static IDLE_UI: Mutex<Vec<(usize, Sender<Job>)>> = Mutex::new(Vec::new());
+
+/// Run `work` on a UI thread of the plug-in library `lib`; the receiver hears when it is done.
+/// The thread stays for the library's next press: Red Giant's windows work only on the thread
+/// that opened the first one. While all of them are busy (a window is open), a new one starts.
+fn on_ui_thread(lib: usize, work: Box<dyn FnOnce() + Send>) -> std::io::Result<Receiver<()>> {
+    let idle = || IDLE_UI.lock().unwrap_or_else(PoisonError::into_inner);
+    let (done, finished) = channel();
+    let mut job: Job = (work, done);
+    let waiting = {
+        let mut list = idle();
+        list.iter().position(|(l, _)| *l == lib).map(|i| list.remove(i).1)
+    };
+    if let Some(tx) = waiting {
+        match tx.send(job) {
+            Ok(()) => return Ok(finished),
+            Err(e) => job = e.0,
+        }
+    }
+    let (tx, rx) = channel::<Job>();
+    std::thread::Builder::new().name("ofx-press".into()).spawn(move || {
+        let mut next = Some(job);
+        while let Some((work, done)) = next {
+            work();
+            idle().push((lib, tx.clone()));
+            let _ = done.send(());
+            next = rx.recv().ok();
+        }
+    })?;
+    Ok(finished)
+}
+
 /// Return an instance to `pool` (idle for `key`), evicting the least recently used ones.
 fn checkin(pool: &Mutex<Pool>, key: u64, inst: Instance) {
     let mut evicted: Vec<Instance> = Vec::new();
@@ -273,7 +309,7 @@ impl OfxEffect {
         let inst = self.checkout(key, None).ok()?;
         let geom = measure_geometry(scale, layer_size);
         let values = self.bindings.decode(params.flat, params.texts, &geom.coord());
-        inst.apply_values(&values);
+        inst.apply_values(&values, geom.layer);
         let fps = self.fps();
         let ctx = Arc::new(RenderCtx::new(
             self.cfg.clone(),
@@ -299,7 +335,7 @@ impl OfxEffect {
     }
 
     /// A push button pressed: `InstanceChanged` for it on the instance `key` renders with (a new
-    /// one if none is idle), with the current values applied first. Runs on its own thread: a
+    /// one if none is idle), with the current values applied first. Runs on a thread of its own ([`on_ui_thread`]): a
     /// plug-in that opens its own window (Mocha Pro) answers only when the window closes, and the
     /// helper must keep serving renders meanwhile. Returns what the plug-in set if it answered
     /// within a moment; later answers come through [`EffectPlugin::changes`].
@@ -334,24 +370,21 @@ impl OfxEffect {
         );
         ctx.retry_misses = true;
         let ctx = Arc::new(ctx);
-        let (pool, lock) = (self.pool.clone(), (self.cfg.safety == Safety::Unsafe).then(|| self.entry.lock.clone()));
-        let (done, answered) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("ofx-press".into())
-            .spawn(move || {
-                let _serial = lock.as_ref().map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-                inst.apply_values(&values);
-                inst.begin(&ctx);
-                // This thread is the plug-in's UI thread: a window it asks for opens here.
-                crate::suites::misc::as_ui(inst.entry.main, inst.handle(), || inst.instance_changed(&name, time * fps));
-                inst.end();
-                // The relay outlives every use of the context's pointer to it.
-                drop(ctx);
-                drop(relay);
-                checkin(&pool, key, inst);
-                let _ = done.send(());
-            })
-            .map_err(|e| format!("can't start the button press: {e}"))?;
+        let pool = self.pool.clone();
+        // Not serialised with renders: "render unsafe" is about two renders at once, and a window may
+        // stay open for hours or wait for an answer that only a free helper can pass on.
+        let work = move || {
+            inst.apply_values(&values, geom.layer);
+            inst.begin(&ctx);
+            // This thread is the plug-in's UI thread: a window it asks for opens here.
+            crate::suites::misc::as_ui(inst.entry.main, inst.handle(), || inst.instance_changed(&name, time * fps));
+            inst.end();
+            // The relay outlives every use of the context's pointer to it.
+            drop(ctx);
+            drop(relay);
+            checkin(&pool, key, inst);
+        };
+        let answered = on_ui_thread(Arc::as_ptr(&self.entry.lock) as usize, Box::new(work)).map_err(|e| format!("can't start the button press: {e}"))?;
         Ok(match answered.recv_timeout(std::time::Duration::from_secs(2)) {
             Ok(()) => self.changes(key),
             Err(_) => vec![],
@@ -398,7 +431,7 @@ impl OfxEffect {
         let (w, h, pad) = (geom.w as usize, geom.h as usize, geom.pad as usize);
         let t = time * fps;
         let values = self.bindings.decode(params.flat, params.texts, &geom.coord());
-        inst.apply_values(&values);
+        inst.apply_values(&values, geom.layer);
         let changed = inst.take_unannounced();
 
         // The plug-in's own layer at the current time: the buffer minus our padding.
@@ -645,5 +678,30 @@ impl EffectPlugin for OfxEffect {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::{ThreadId, current};
+
+    #[test]
+    fn presses_of_one_library_reuse_its_free_ui_thread() {
+        let id = |lib: usize| -> ThreadId {
+            let (tx, rx) = channel();
+            let done = on_ui_thread(lib, Box::new(move || tx.send(current().id()).unwrap())).unwrap();
+            done.recv().unwrap();
+            rx.recv().unwrap()
+        };
+        let first = id(1);
+        assert_eq!(id(1), first);
+        assert_ne!(id(2), first);
+        // A press while the first one's window is open doesn't wait for it.
+        let (close, open) = channel::<()>();
+        let window = on_ui_thread(1, Box::new(move || open.recv().unwrap())).unwrap();
+        assert_ne!(id(1), first);
+        close.send(()).unwrap();
+        window.recv().unwrap();
     }
 }
